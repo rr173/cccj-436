@@ -1,0 +1,9 @@
+{
+  "op_id": "curl-train-1",
+  "train_id": "T901",
+  "stops": [
+    {"seq": 1, "name": "Kunming"},
+    {"seq": 2, "name": "Dali"},
+    {"seq": 3, "name": "Lijiang"}
+  ]
+}

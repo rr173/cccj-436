@@ -28,6 +28,30 @@ POST /refunds/orders/<order_id>/reconcile     query terminal and converge
 GET  /refunds/orders/<order_id>/segments/<seg_id>/evidence
                                                advisory plan/voucher cross-check
 
+Luggage sealed-box handover (see :mod:`railguard.luggage`):
+
+POST /luggage/trains                           register a train service
+GET  /luggage/trains                           list train services
+POST /luggage/items                            register a checked item
+GET  /luggage/items                            list items
+GET  /luggage/items/<tag>                      item state + history
+GET  /luggage/items/<tag>/history              item history only
+GET  /luggage/stock/<station>                  loose stock at a station
+POST /luggage/items/<tag>/deliver              credential-checked delivery
+POST /luggage/seals                            seal a box from a manifest
+GET  /luggage/seals                            list sealings
+GET  /luggage/seals/<seal_id>                  one sealing + its dispatches
+POST /luggage/seals/<seal_id>/open             open for a piece count
+POST /luggage/seals/<seal_id>/scan             batch scan seen tags
+POST /luggage/seals/<seal_id>/close            close count; declare missing
+POST /luggage/dispatches                       dispatch a seal
+GET  /luggage/dispatches                       list dispatches
+GET  /luggage/dispatches/<dispatch_id>         one dispatch
+POST /luggage/dispatches/<dispatch_id>/receive destination receipt
+GET  /luggage/missing                          list missing records
+GET  /luggage/missing/<missing_id>             one record + frozen trace
+POST /luggage/missing/recover                  recover a found missing item
+
 Every response is JSON.  Errors use ``{"ok":false,"error":{...}}`` with a
 stable machine-readable ``code``.
 """
@@ -36,10 +60,10 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
+from .luggage import LuggageError, LuggageService
 from .refund import RefundError, RefundService
 from .service import RailService, ServiceError
 from .store import StoreError
@@ -47,9 +71,12 @@ from .store import StoreError
 _TRAIN = re.compile(r"^/trains/([^/]+)(/.*)?$")
 
 
-def make_handler(service: RailService, refunds: RefundService | None = None):
+def make_handler(service: RailService, refunds: RefundService | None = None,
+                 luggage: LuggageService | None = None):
     if refunds is None:
         refunds = RefundService(service.store.root, rail=service)
+    if luggage is None:
+        luggage = LuggageService(service.store.root, store=service.store)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "RailGuard/1.0"
@@ -72,6 +99,9 @@ def make_handler(service: RailService, refunds: RefundService | None = None):
                                           "detail": detail}})
 
         def _refund_error(self, exc: RefundError):
+            self._error(exc.status, exc.code, exc.message, exc.detail)
+
+        def _luggage_error(self, exc: LuggageError):
             self._error(exc.status, exc.code, exc.message, exc.detail)
 
         def _body(self):
@@ -139,9 +169,130 @@ def make_handler(service: RailService, refunds: RefundService | None = None):
                 return self._send(200, result)
             self._error(404, "NOT_FOUND", "no refund route for /refunds/...")
 
+        # -- luggage routes ------------------------------------------------
+        def _luggage_get(self_h, parts, query):
+            # ``parts`` are path segments after "luggage".
+            if not parts:
+                return self_h._error(404, "NOT_FOUND",
+                                     "use a /luggage/<resource> route")
+            resource = parts[0]
+            if resource == "trains":
+                return self_h._send(200, {"ok": True,
+                                          "trains": luggage.list_trains()})
+            if resource == "items":
+                if len(parts) == 1:
+                    station = query.get("station", [None])[0]
+                    custody = query.get("custody", [None])[0]
+                    return self_h._send(200, {"ok": True,
+                        "items": luggage.list_items(station=station,
+                                                    custody=custody)})
+                tag = unquote(parts[1])
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                                              "item": luggage.get_item(tag)})
+                if len(parts) == 3 and parts[2] == "history":
+                    view = luggage.get_item(tag)
+                    return self_h._send(200, {"ok": True, "tag": tag,
+                                              "history": view["history"]})
+            if resource == "stock":
+                if len(parts) != 2:
+                    return self_h._error(404, "NOT_FOUND",
+                                         "use GET /luggage/stock/<station>")
+                return self_h._send(200, {"ok": True, "station": parts[1],
+                    "loose_stock": luggage.loose_stock(unquote(parts[1]))})
+            if resource == "seals":
+                if len(parts) == 1:
+                    box_no = query.get("box_no", [None])[0]
+                    status = query.get("status", [None])[0]
+                    return self_h._send(200, {"ok": True,
+                        "seals": luggage.list_seals(status=status,
+                                                    box_no=box_no)})
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                        "seal": luggage.get_seal(unquote(parts[1]))})
+            if resource == "dispatches":
+                if len(parts) == 1:
+                    status = query.get("status", [None])[0]
+                    train_id = query.get("train_id", [None])[0]
+                    return self_h._send(200, {"ok": True,
+                        "dispatches": luggage.list_dispatches(
+                            status=status, train_id=train_id)})
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                        "dispatch": luggage.get_dispatch(unquote(parts[1]))})
+            if resource == "missing":
+                if len(parts) == 1:
+                    status = query.get("status", [None])[0]
+                    tag = query.get("tag", [None])[0]
+                    return self_h._send(200, {"ok": True,
+                        "missing": luggage.list_missing(status=status,
+                                                        tag=tag)})
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                        "missing": luggage.get_missing(unquote(parts[1]))})
+            self_h._error(404, "NOT_FOUND",
+                          "no luggage route for /luggage/%s" % "/".join(parts))
+
+        def _luggage_post(self_h, parts, body):
+            if not parts:
+                return self_h._error(404, "NOT_FOUND",
+                                     "use a /luggage/<resource> route")
+            resource = parts[0]
+            payload = body if isinstance(body, dict) else {}
+
+            def created(result):
+                # First acceptance of a create is 201; an idempotent replay of
+                # the same op_id is 200, mirroring the refund API.
+                return self_h._send(200 if result.get("replayed") else 201,
+                                    {"ok": True, **result})
+
+            if resource == "trains" and len(parts) == 1:
+                return created(luggage.register_train(payload))
+            if resource == "items":
+                if len(parts) == 1:
+                    return created(luggage.register_item(payload))
+                tag = unquote(parts[1])
+                if len(parts) == 3 and parts[2] == "deliver":
+                    payload = dict(payload)
+                    payload.setdefault("tag", tag)
+                    return self_h._send(200, {"ok": True,
+                        **luggage.deliver_item(payload)})
+            if resource == "seals":
+                if len(parts) == 1:
+                    return created(luggage.create_seal(payload))
+                seal_id = unquote(parts[1])
+                payload = dict(payload)
+                payload.setdefault("seal_id", seal_id)
+                if len(parts) == 3 and parts[2] == "open":
+                    return self_h._send(200, {"ok": True,
+                        **luggage.open_seal(payload)})
+                if len(parts) == 3 and parts[2] == "scan":
+                    result = luggage.scan_tags(payload)
+                    return self_h._send(200, {"ok": True, **result})
+                if len(parts) == 3 and parts[2] == "close":
+                    return self_h._send(200, {"ok": True,
+                        **luggage.close_count(payload)})
+            if resource == "dispatches" and len(parts) == 1:
+                return created(luggage.dispatch_seal(payload))
+            if len(parts) == 3 and parts[0] == "dispatches":
+                dispatch_id = unquote(parts[1])
+                payload = dict(payload)
+                payload.setdefault("dispatch_id", dispatch_id)
+                if parts[2] == "receive":
+                    return self_h._send(200, {"ok": True,
+                        **luggage.receive_seal(payload)})
+            if resource == "missing":
+                if len(parts) == 2 and parts[1] == "recover":
+                    return self_h._send(200, {"ok": True,
+                        **luggage.recover_item(payload)})
+            self_h._error(404, "NOT_FOUND",
+                          "no luggage route for /luggage/%s" % "/".join(parts))
+
         # -- routes -------------------------------------------------------
         def do_GET(self):
-            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            raw_path, _, raw_query = self.path.partition("?")
+            path = raw_path.rstrip("/") or "/"
+            query = parse_qs(raw_query, keep_blank_values=True)
             try:
                 if path == "/health":
                     return self._send(200, {"ok": True, "service": "railguard"})
@@ -152,6 +303,10 @@ def make_handler(service: RailService, refunds: RefundService | None = None):
                     parts = [p for p in path.split("/") if p]
                     # parts[0] == "refunds"
                     return self._refund_get(parts[1:])
+                if path.startswith("/luggage"):
+                    parts = [p for p in path.split("/") if p]
+                    # parts[0] == "luggage"
+                    return self._luggage_get(parts[1:], query)
                 m = _TRAIN.match(path)
                 if m:
                     doc_id, rest = m.group(1), (m.group(2) or "")
@@ -171,6 +326,8 @@ def make_handler(service: RailService, refunds: RefundService | None = None):
                         return self._send(200, {"ok": True,
                                                 "events": service.events(doc_id)})
                 self._error(404, "NOT_FOUND", "no route for %s" % path)
+            except LuggageError as exc:
+                self._luggage_error(exc)
             except RefundError as exc:
                 self._refund_error(exc)
             except ServiceError as exc:
@@ -193,6 +350,9 @@ def make_handler(service: RailService, refunds: RefundService | None = None):
                 if path.startswith("/refunds"):
                     parts = [p for p in path.split("/") if p]
                     return self._refund_post(parts[1:], body)
+                if path.startswith("/luggage"):
+                    parts = [p for p in path.split("/") if p]
+                    return self._luggage_post(parts[1:], body)
                 m = _TRAIN.match(path)
                 if not m:
                     self._error(404, "NOT_FOUND", "no route for %s" % path)
@@ -213,6 +373,8 @@ def make_handler(service: RailService, refunds: RefundService | None = None):
                     return self._send(200, {"ok": True,
                                             "train": service.replan(doc_id)})
                 self._error(404, "NOT_FOUND", "no route for %s" % path)
+            except LuggageError as exc:
+                self._luggage_error(exc)
             except RefundError as exc:
                 self._refund_error(exc)
             except ServiceError as exc:
@@ -229,7 +391,10 @@ def make_handler(service: RailService, refunds: RefundService | None = None):
 def make_server(host, port, root, refund_terminal_url=None):
     service = RailService(root)
     refunds = RefundService(root, terminal_url=refund_terminal_url, rail=service)
-    httpd = ThreadingHTTPServer((host, port), make_handler(service, refunds))
+    luggage = LuggageService(root, store=service.store)
+    httpd = ThreadingHTTPServer((host, port),
+                                make_handler(service, refunds, luggage))
     httpd.service = service
     httpd.refunds = refunds
+    httpd.luggage = luggage
     return httpd

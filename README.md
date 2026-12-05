@@ -364,6 +364,188 @@ The fully scripted, asserted version of this walkthrough — including the two
 lost-reply terminal outcomes, restarts and the concurrency burst — is
 `python3 scripts/refund_demo.py`.
 
+## Tourist-train luggage seal handover (封签周转箱行李交接)
+
+Since 1.2 RailGuard also tracks checked luggage moving in **sealed reusable
+boxes** on tourist trains, including mid-route partial unloading, open-box
+piece counts, shortages (缺件) and recovery.  It uses the same persistence
+style as the refund ledger: one in-process lock serialises every mutation and
+the whole luggage ledger is stored under the reserved id
+`__luggage_ledger__` (atomic checksummed `state.json` + audit `events.jsonl`),
+so every custody decision survives a restart.  Pure standard library.
+
+### Custody model (the single hard invariant)
+
+Every item always has **exactly one effective custody**:
+
+| custody | meaning | manageable at a station? |
+| --- | --- | --- |
+| `registered` | loose stock confirmed piece-by-piece at the origin | yes (pack/deliver) |
+| `loose` | piece-confirmed loose stock after a scan or recovery | yes (pack/deliver) |
+| `sealed` | inside a sealed, not-yet-counted box | no |
+| `in_transit` | its box is on an active dispatch | no |
+| `pending_count` | box open, this manifest item not yet scanned | no |
+| `missing` | count closed without it, open missing record | no |
+| `delivered` | picked up by the passenger (terminal) | — |
+
+Pending-count and missing items must be individually confirmed (scanned or
+recovered) before they can be packed into a new box or handed to a passenger.
+Whole-box receipt only proves the **box** arrived; it never establishes that a
+particular item was inside.
+
+### Seals, boxes and the count
+
+* Each sealing gets an **independent seal id** (`SEAL-0001`, …); a box number
+  may be reused only **after the count is closed** (`BOX_IN_USE` otherwise),
+  so the seal id, not the box number, identifies a sealing and its manifest.
+* Opening a seal puts every manifest item into `pending_count`.  Staff scan
+  physically seen tags in batches: each manifest tag scanned immediately
+  becomes loose stock at the opening station (it can be delivered or packed
+  onward straight away), while the rest stay pending.
+* A tag not on the manifest is recorded as an **anomaly**; the station does
+  not gain custody of it and no item is created from the scan.
+* Closing the count settles it against the original manifest: scanned tags
+  are the found set, un-scanned manifest tags become **missing records**.  An
+  item already re-packed and dispatched while the original box was still open
+  still counts as *found* for the original sealing.
+* Each missing record freezes, at declaration time, the **last station where
+  the item was confirmed piece-by-piece** and every later handover
+  (dispatches, whole-box receipts flagged `box_level_only`, the opening and
+  the declaration).  Recovery appends to the live history but never rewrites
+  that frozen conclusion.
+
+### Dispatch, receipt and when a box must be opened
+
+* A train service is registered with ordered stops; stations are identified
+  by stop **name**.  A dispatch names a registered train, the seal and
+  boarding/alighting stations.  Boarding must equal the box's current station
+  (`BOARDING_MISMATCH`) and alighting must be strictly later on that train
+  (`BAD_STOP_ORDER`); only the named destination may sign (`NOT_DESTINATION`).
+* Receipt records two booleans: `seal_intact` and `seal_matches`.  An intact,
+  matching box may keep its original seal and be re-carried.  It must still be
+  opened first when it holds items claimable at the current station
+  (`DUE_ITEMS_MUST_OPEN`).
+* A damaged or non-matching seal may be taken over, but the box is flagged
+  `must_open_before_forward`; any onward dispatch is refused
+  (`SEAL_DAMAGED_MUST_OPEN`) until it has been opened and counted.
+* Missing items are recovered separately against their open missing record
+  (`POST /luggage/missing/recover`): the piece returns to loose stock at the
+  station where it was found and the original missing trail is retained.
+* Delivery is allowed once, from loose stock at the claim station, and only
+  with the matching pickup credential (`CREDENTIAL_MISMATCH` is HTTP 403);
+  a second delivery is `ALREADY_DELIVERED`.
+
+### Idempotency and concurrency
+
+Every mutating request carries a client-generated **`op_id`**.  The same id
+with the same content returns the original result with `"replayed": true`;
+the same id with different content is refused with `OP_ID_CONFLICT` (409).
+All mutations run under one lock with an atomic snapshot write, so concurrent
+scans, closes, re-packing and deliveries can never create two live custodies
+for one item (losing calls get a clean domain error such as
+`NOT_IN_LOOSE_STOCK`).
+
+### Luggage HTTP API
+
+All responses use the standard envelope; mutating calls are POST and require
+`op_id` in the body.
+
+| method | path | operation |
+| --- | --- | --- |
+| POST | `/luggage/trains` | register a train service with ordered named stops |
+| GET | `/luggage/trains` | list train services |
+| POST | `/luggage/items` | register a tag (origin, claim station, credential) |
+| GET | `/luggage/items` | list items (optional `?station=`, `?custody=`) |
+| GET | `/luggage/items/<tag>` | latest state + full append-only history |
+| GET | `/luggage/items/<tag>/history` | just the item history |
+| GET | `/luggage/stock/<station>` | piece-confirmed loose stock at a station |
+| POST | `/luggage/items/<tag>/deliver` | credential-checked one-time delivery |
+| POST | `/luggage/seals` | seal a box from a manifest of loose tags |
+| GET | `/luggage/seals` / `/luggage/seals/<id>` | list / inspect a sealing (manifest, scans, anomalies, receipt, dispatches) |
+| POST | `/luggage/seals/<id>/open` | open for a piece count |
+| POST | `/luggage/seals/<id>/scan` | batch-scan seen tags (manifest entries + anomalies) |
+| POST | `/luggage/seals/<id>/close` | close the count; un-scanned tags become missing |
+| POST | `/luggage/dispatches` | dispatch a seal on a train between two stops |
+| GET | `/luggage/dispatches` / `/luggage/dispatches/<id>` | list / inspect dispatches |
+| POST | `/luggage/dispatches/<id>/receive` | destination receipt (intact/matching flags) |
+| GET | `/luggage/missing` | list missing records (optional `?status=`, `?tag=`) |
+| GET | `/luggage/missing/<id>` | one missing record with its frozen trace |
+| POST | `/luggage/missing/recover` | recover a found piece against an open missing record |
+
+Common error codes: `MISSING_OP_ID`, `OP_ID_CONFLICT`, `TAG_EXISTS`,
+`TRAIN_NOT_FOUND`, `STOP_NOT_FOUND`, `BAD_STOP_ORDER`, `BOARDING_MISMATCH`,
+`NOT_DESTINATION`, `BOX_IN_USE`, `NOT_IN_LOOSE_STOCK`, `SEAL_IN_TRANSIT`,
+`SEAL_NOT_SEALED`, `SEAL_NOT_OPEN`, `DUE_ITEMS_MUST_OPEN`,
+`SEAL_DAMAGED_MUST_OPEN`, `CREDENTIAL_MISMATCH` (403), `ALREADY_DELIVERED`,
+`MISSING_ALREADY_RESOLVED`.  Conflicts return 409, unknown resources 404,
+validation problems 400.
+
+### curl walkthrough (the mid-route open / continue / shortage story)
+
+Start the service as usual:
+
+```bash
+python3 -m railguard.cli serve --root ./state --host 127.0.0.1 --port 8765
+```
+
+```bash
+# train with named, ordered stops
+curl -s -X POST localhost:8765/luggage/trains \
+     -H 'Content-Type: application/json' \
+     -d @examples/luggage_train_t901.json
+# three pieces registered at Kunming (L02 is claimable at Dali)
+for t in 'L01 Lijiang PW-L01' 'L02 Dali PW-L02' 'L03 Lijiang PW-L03'; do
+  set -- $t
+  curl -s -X POST localhost:8765/luggage/items \
+       -H 'Content-Type: application/json' \
+       -d "{\"op_id\":\"reg-$1\",\"tag\":\"$1\",\"origin_station\":\"Kunming\",
+            \"claim_station\":\"$2\",\"credential\":\"$3\"}"
+done
+# seal all three into BOX-A (independent seal id SEAL-xxxx)
+curl -s -X POST localhost:8765/luggage/seals -H 'Content-Type: application/json' -d '{
+  "op_id":"seal-1","box_no":"BOX-A","station":"Kunming",
+  "seal_no":"SEAL-KM-77","tags":["L01","L02","L03"]}'
+# ... use the returned seal id below
+SID=SEAL-0001
+# carry Kunming -> Dali and sign for an intact, matching box
+curl -s -X POST localhost:8765/luggage/dispatches -H 'Content-Type: application/json' -d "{
+  \"op_id\":\"dsp-1\",\"train_id\":\"T901\",\"seal_id\":\"$SID\",
+  \"boarding_station\":\"Kunming\",\"alighting_station\":\"Dali\"}"
+curl -s -X POST localhost:8765/luggage/dispatches/DSP-0001/receive \
+     -H 'Content-Type: application/json' -d '{
+  "op_id":"rcv-1","station":"Dali","seal_intact":true,"seal_matches":true}'
+# L02 is due at Dali, so the box must be opened; scan in batches
+curl -s -X POST localhost:8765/luggage/seals/$SID/open \
+     -H 'Content-Type: application/json' -d '{"op_id":"open-1","station":"Dali"}'
+curl -s -X POST localhost:8765/luggage/seals/$SID/scan \
+     -H 'Content-Type: application/json' -d '{"op_id":"scan-1","station":"Dali","tags":["L02"]}'
+curl -s -X POST localhost:8765/luggage/seals/$SID/scan \
+     -H 'Content-Type: application/json' -d '{"op_id":"scan-2","station":"Dali","tags":["L01","GHOST"]}'
+# L01 continues in a new box while the original is still being counted
+curl -s -X POST localhost:8765/luggage/seals -H 'Content-Type: application/json' -d '{
+  "op_id":"seal-2","box_no":"BOX-B","station":"Dali","tags":["L01"]}'
+# close the original count: L03 is missing, L01/L02 are found
+curl -s -X POST localhost:8765/luggage/seals/$SID/close \
+     -H 'Content-Type: application/json' -d '{"op_id":"close-1","station":"Dali"}'
+# inspect the shortage: last piece confirmation + later handovers
+curl -s localhost:8765/luggage/missing/MISS-0001 | python3 -m json.tool
+# recover L03 later, against its open missing record
+curl -s -X POST localhost:8765/luggage/missing/recover \
+     -H 'Content-Type: application/json' -d '{
+  "op_id":"rec-1","missing_id":"MISS-0001","tag":"L03","station":"Lijiang"}'
+```
+
+The fully scripted, asserted version (it also covers damaged seals, box
+reuse, idempotency conflict, a service restart and a concurrency burst, and
+prints `通过 N / N 项检查` with a non-zero exit on any failure) is:
+
+```bash
+python3 scripts/luggage_demo.py
+python3 scripts/luggage_demo.py --workdir ./luggage-demo --keep
+```
+
+Luggage tests: `python3 -m unittest discover -s tests -p "test_luggage.py" -v`.
+
 ## Restart recovery
 
 `JsonStore` keeps `<root>/<doc>/state.json` (checksummed, written via temp
@@ -382,3 +564,12 @@ processed but whose reply was lost. The refund terminal keeps
 writer and can be restarted independently without losing `paid`/`cancelled`
 truth or cancel tombstones. `scripts/refund_demo.py` exercises both restarts
 and both terminal outcomes end to end.
+
+The luggage feature uses the same mechanism under the reserved id
+`__luggage_ledger__`.  After a restart a fresh `LuggageService(root)` reloads
+every item (with its full custody history), sealing and its count result,
+dispatch receipt, and missing record including the trace frozen at
+declaration; the operation-id ledger is reloaded too, so a retried request is
+still recognised as a replay or an `OP_ID_CONFLICT`.
+`scripts/luggage_demo.py` restarts the HTTP process and re-queries all of the
+above.
