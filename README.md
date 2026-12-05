@@ -8,6 +8,47 @@ it cannot protect, and survives restarts.
 
 Pure standard library (no third-party packages). Python 3.8+.
 
+Since 1.1 it also handles **post-journey refunds and reconciliation**
+(行程结束后的退款办理与对账): clerks register paid orders, record versioned
+fulfillment conclusions (original train ridden / connection fulfilled /
+not fulfilled / pending), and the service allocates refund balances across
+the original payment flows with hard occupancy guards. Out-pay is simulated
+by an **independent, separately restartable local refund terminal**
+(`railguard.refund_terminal`). No real payment channel is involved.
+
+## Refund quick start (two local processes)
+
+```bash
+# terminal 1: the independent simulated payout side (own state dir)
+python3 -m railguard.refund_terminal serve --root ./terminal-state \
+        --host 127.0.0.1 --port 8766
+
+# terminal 2: RailGuard HTTP service, pointed at the refund terminal
+python3 -m railguard.cli serve --root ./state --host 127.0.0.1 --port 8765 \
+        --refund-terminal-url http://127.0.0.1:8766
+# (the URL also defaults to $RAILGUARD_REFUND_TERMINAL_URL or
+#  http://127.0.0.1:8766)
+```
+
+The one-command reproducible walkthrough (starts both processes itself on
+ephemeral ports, restarts them, and asserts every rule below):
+
+```bash
+python3 scripts/refund_demo.py                 # fresh temp workdir
+python3 scripts/refund_demo.py --workdir ./demo-run --keep
+```
+
+The script covers **both terminal outcomes after a lost result reply with a
+late supplementary ride report** — payout-then-correction (money already
+out, flagged for finance review, no clawback) and cancel-then-correction
+(quota released and reused) — plus cancel-before-instruction, restarts of
+both services, order-local idempotency and a concurrency burst. It prints
+`通过 N / N 项检查` and writes `summary.json` into the workdir; exit code is
+0 only when every check passes.
+
+Refund tests: `python3 -m unittest tests.test_refunds -v`
+(all tests: `python3 -m unittest discover -s tests -p "test_*.py"`).
+
 ## Run
 
 ```bash
@@ -133,6 +174,196 @@ Plan fields of note:
 * `protection` — per passenger tier, protectable/seated/unprotected legs.
 * `unprotected` — unfulfilled passengers with the earliest unguaranteed stop.
 
+## Post-journey refunds and reconciliation
+
+The refund ledger lives in the same state root as the train service
+(`<root>/__refund_ledger__/state.json`, checksummed atomic snapshot plus an
+audit `events.jsonl`) and is fully restart-safe. It never moves money
+itself: it issues fixed **payment instructions** to the independent refund
+terminal and converges their results by querying it by instruction number.
+
+### Money and registration rules
+
+* All amounts are integer **fen**. A segment's 实收 `amount` is `>= 0`; a
+  payment flow's `amount` is `> 0`.
+* An order contains `segments[]` — each `{pid, train_id, origin, dest,
+  amount}` (origin/dest are stop `seq`s; when `train_id` matches a RailGuard
+  train the stops/names are validated and enriched) — and `payments[]` in
+  original payment order, each `{payment_id?, amount, method?, memo?}`.
+* `sum(segment amounts) == sum(payment amounts)` else `AMOUNT_MISMATCH`.
+* `(pid, train_id, origin, dest)` is unique inside an order
+  (`DUPLICATE_SEGMENT`); the same passenger interval on a different train is
+  a different segment.
+* `order_id` is supplied or auto-generated; re-registering the same id is
+  `ORDER_EXISTS`.
+
+### Versioned fulfillment conclusions
+
+Each segment starts at `pending` (待核, version 0). A conclusion POST
+records one of:
+
+| status | meaning | refundable? |
+| --- | --- | --- |
+| `pending` | 待核 / not yet verified | no |
+| `original_ridden` | 原车已乘 | no (fulfilled) |
+| `connection_fulfilled` | 接续已履行 — the connection completed the interval | no (fulfilled) |
+| `not_fulfilled` | 未履行, verified | **yes (the only state)** |
+
+Every conclusion is appended to `conclusion_history` with its version,
+status, `basis` (required 依据), optional `evidence[]`, staff and timestamp.
+A correction must send `base_version` equal to the current
+`conclusion_version`; a stale write is refused with
+`CONCLUSION_VERSION_STALE` (HTTP 409) and adds no record. A segment finished
+by a connection counts as fulfilled even if the original train did not run
+it.
+
+`GET /refunds/orders/<id>/segments/<sid>/evidence` returns **advisory**
+cross-check material from the existing plan: actual `history` seats on the
+interval, current `seatmap` seats, matching vouchers (including `used`),
+relevant events and derived facts. A seat assignment, a connection promise
+or "no seat allocated" can never by itself establish fulfillment — the
+clerk's versioned conclusion with basis is the only decision.
+
+### Refund requests, allocation and occupancy
+
+`POST /refunds/orders/<id>/requests` with
+`{"ref_no": "<order-local number>", "segments": ["S1", "S2", ...]}`
+processes the selected segments **in request order**. For each segment the
+refundable balance is
+
+```
+balance = segment.amount - sum(instructions accounting=refunded)
+                        - sum(instructions accounting=occupied)
+```
+
+The balance is then split across payment flows walked in **original payment
+order**, filling each flow's available amount
+(`flow.amount - occupied - refunded`); one refund can span several flows and
+each allocation becomes one immutable instruction
+`{instruction_id, segment_id, payment_id, amount}` — the amount, original
+flow and segment are fixed at acceptance. Creating instructions occupies
+**both** the segment and the flow quota until the result is finally known.
+The allocate-and-record critical section is locked in-process and persisted
+atomically, so concurrent applications cannot over-refund (losers get
+`NO_REFUNDABLE_BALANCE`).
+
+**Order-local idempotency:** `ref_no` is unique per order. Re-posting the
+same `ref_no` with the same ordered segment content returns the original
+request and its live progress (`"replayed": true`, same instruction ids);
+the same number with different content is refused `REF_NO_CONFLICT` (409)
+with both content lists in `detail`.
+
+### The independent refund terminal
+
+`railguard/refund_terminal.py` is a separate stdlib HTTP service with its own
+persistent state (`--root`), restartable independently of RailGuard:
+
+| method | path | operation |
+| --- | --- | --- |
+| GET | `/health` | liveness |
+| POST | `/instructions` | 受理/register `{instruction_id, amount, memo?}` (idempotent; amount mismatch -> 409) |
+| POST | `/instructions/<id>/pay` | 模拟出款 |
+| POST | `/instructions/<id>/cancel` | 撤销 (creates a tombstone if the instruction is unknown) |
+| GET | `/instructions/<id>` | 按指令号查实结果 |
+| GET | `/instructions` | all instructions |
+
+An instruction has exactly one terminal state, `paid` or `cancelled`;
+whichever of pay/cancel completes first wins and the second terminal
+operation is `409 TERMINAL_FINAL` (with `detail.current_state`). A cancel may
+arrive before the original instruction: the terminal stores a cancel
+tombstone (`cancel_pending`); the late `POST /instructions` is registered
+already `cancelled` (`cancel_before_arrival: true`) and any later pay is
+refused. Pay/cancel retries on an already-terminal record are idempotent
+replays. Terminal state is written atomically and survives restarting the
+terminal process.
+
+### Reconciliation, corrections and lost replies
+
+RailGuard never assumes a reply arrived. `POST /refunds/orders/<id>/reconcile`
+(and the automatic sync inside a conclusion correction) for every open
+instruction: (1) retries the idempotent accept if dispatch never succeeded;
+(2) delivers a pending cancel; (3) queries the terminal by instruction number
+and applies the result idempotently:
+
+* terminal `paid`      -> local accounting `refunded` (占额转为已退);
+* terminal `cancelled` / cancel tombstone -> `released` (占额释放, quota
+  becomes available again);
+* terminal `accepted`  -> stays `occupied` (在途).
+
+Reconciliation after a RailGuard restart works because the ledger and all
+instruction ids are persisted; repeated reconcile never double-books and
+never rewrites `paid` as `cancelled`.
+
+When a correction makes a segment lose refund eligibility (to
+`original_ridden` / `connection_fulfilled`), the service stops further
+issuance for that segment and requests cancellation of every related
+instruction whose result is still unknown:
+
+* cancel confirmed -> occupancy released only then; if the segment is later
+  corrected back to `not_fulfilled` (a new version based on the current one),
+  the released quota can be used by a new request (old instructions remain as
+  `released` history);
+* payout already completed before the correction -> the occupancy converts to
+  `refunded` and the segment's `review_amount` flags the amount that is
+  currently no longer refundable for **finance review**; the system does not
+  auto-claw it back and creates no new instructions.
+
+### Refund HTTP API
+
+| method | path | meaning |
+| --- | --- | --- |
+| GET | `/refunds/orders` | list orders with totals |
+| POST | `/refunds/orders` | register a paid order |
+| GET | `/refunds/orders/<order_id>` | full ledger: segments (latest conclusion, `refunded`/`inflight`/`released`/`review_amount`/`eligible_balance`), payment flows, requests with progress, instructions and the `correspondence` rows linking 站间 ↔ 原流水 ↔ 退款指令 ↔ 终态 |
+| GET | `/refunds/orders/<order_id>/requests/<ref_no>` | one request + progress |
+| POST | `/refunds/orders/<order_id>/conclusions` | record/correct a conclusion (`segment` id or natural key, `status`, `basis`, `base_version`) |
+| POST | `/refunds/orders/<order_id>/requests` | submit a refund; same `ref_no`+content replays |
+| POST | `/refunds/orders/<order_id>/reconcile` | query terminal and converge all open instructions |
+| GET | `/refunds/orders/<order_id>/segments/<seg_id>/evidence` | advisory plan/voucher cross-check |
+
+Refund errors reuse the `{"ok": false, "error": {"code", ...}}` envelope;
+conflicts (`ORDER_EXISTS`, `REF_NO_CONFLICT`, `CONCLUSION_VERSION_STALE`,
+`SEGMENT_NOT_REFUNDABLE`, `NO_REFUNDABLE_BALANCE`, `DUPLICATE_SEGMENT`)
+return HTTP 409, missing orders/segments/requests 404, validation problems
+400. A terminal outage is recorded per instruction in the reconcile `report`
+(`errors[]`) and leaves occupancy intact for the next reconcile.
+
+### Manual curl example
+
+Start the two processes as in [Refund quick start](#refund-quick-start-two-local-processes),
+and create the shipped sample train first (`python3 -m railguard.cli create
+--root ./state --doc data/train_a.json`, or `POST /trains` with
+`data/train_a.json`).  `examples/refund_order_train_a.json` matches that
+train (segments p7 `3->4` = 1200 fen and p8 `1->3` = 2400 fen; flows P1
+2000 + P2 1600):
+
+```bash
+# register (the shipped example payload)
+curl -s -X POST localhost:8765/refunds/orders -H 'Content-Type: application/json' \
+     -d @examples/refund_order_train_a.json
+# conclude S1 (p7 Hillcrest->Oakfield) not fulfilled; current version is 0
+curl -s -X POST localhost:8765/refunds/orders/ORD-EXAMPLE-1/conclusions \
+     -H 'Content-Type: application/json' -d '{
+  "segment":"S1","status":"not_fulfilled","basis":"clerk verified after journey","base_version":0}'
+# refund S1 with an order-local number -> allocates P1 1200 (one instruction)
+curl -s -X POST localhost:8765/refunds/orders/ORD-EXAMPLE-1/requests \
+     -H 'Content-Type: application/json' -d '{
+  "ref_no":"R1","segments":["S1"]}'
+# simulate payout / cancel at the independent terminal (use the instruction id
+# returned above or from GET /refunds/orders/ORD-EXAMPLE-1)
+curl -s -X POST localhost:8766/instructions/INS-.../pay    -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST localhost:8766/instructions/INS-.../cancel -H 'Content-Type: application/json' -d '{"reason":"..."}'
+# converge RailGuard (also enough after a restart / lost reply)
+curl -s -X POST localhost:8765/refunds/orders/ORD-EXAMPLE-1/reconcile \
+     -H 'Content-Type: application/json' -d '{}'
+# inspect every correspondence (segments, flows, instructions, terminal state)
+curl -s localhost:8765/refunds/orders/ORD-EXAMPLE-1 | python3 -m json.tool
+```
+
+The fully scripted, asserted version of this walkthrough — including the two
+lost-reply terminal outcomes, restarts and the concurrency burst — is
+`python3 scripts/refund_demo.py`.
+
 ## Restart recovery
 
 `JsonStore` keeps `<root>/<doc>/state.json` (checksummed, written via temp
@@ -140,3 +371,14 @@ file + `os.replace`, guarded by an `flock`) and an `events.jsonl` audit log.
 A restart reloads the snapshot; because the planner is deterministic and the
 event log is appended before the snapshot, re-deriving reaches the same plan.
 `RailService(root)` reconstructs everything.
+
+The refund ledger uses the same store under the reserved id
+`__refund_ledger__` (its own checksummed `state.json` + audit `events.jsonl`),
+so a RailGuard restart reloads every order, conclusion version, request and
+fixed instruction; calling `POST /refunds/orders/<id>/reconcile` afterwards
+queries the terminal by instruction number and settles any result that was
+processed but whose reply was lost. The refund terminal keeps
+`<terminal-root>/terminal-state.json` with the same atomic/checksummed
+writer and can be restarted independently without losing `paid`/`cancelled`
+truth or cancel tombstones. `scripts/refund_demo.py` exercises both restarts
+and both terminal outcomes end to end.

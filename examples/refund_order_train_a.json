@@ -1,0 +1,40 @@
+{
+  "order_id": "ORD-EXAMPLE-1",
+  "label": "Example paid order for data/train_a.json (Train A)",
+  "staff": "clerk-demo",
+  "currency": "CNY",
+  "segments": [
+    {
+      "pid": "p7",
+      "passenger_name": "late traveller",
+      "train_id": "train-A",
+      "origin": 3,
+      "dest": 4,
+      "amount": 1200
+    },
+    {
+      "pid": "p8",
+      "passenger_name": "mates pair member",
+      "train_id": "train-A",
+      "origin": 1,
+      "dest": 3,
+      "amount": 2400
+    }
+  ],
+  "payments": [
+    {
+      "payment_id": "P1",
+      "seq": 1,
+      "amount": 2000,
+      "method": "wechat",
+      "memo": "original payment, oldest"
+    },
+    {
+      "payment_id": "P2",
+      "seq": 2,
+      "amount": 1600,
+      "method": "alipay",
+      "memo": "original payment, newest"
+    }
+  ]
+}

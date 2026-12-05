@@ -15,6 +15,19 @@ POST /trains/<doc_id>/events                   submit one event or a list
 POST /trains/<doc_id>/replan                   recompute unexecuted parts
 POST /trains/<doc_id>/events/replay?from=N     re-derive (restart recovery)
 
+Post-journey refunds (see :mod:`railguard.refund` and the independent
+:mod:`railguard.refund_terminal`):
+
+GET  /refunds/orders                          list refund orders
+POST /refunds/orders                          register a paid order
+GET  /refunds/orders/<order_id>               full ledger + correspondence
+GET  /refunds/orders/<order_id>/requests/<ref_no>
+POST /refunds/orders/<order_id>/conclusions    record/correct a conclusion
+POST /refunds/orders/<order_id>/requests       submit (or replay) a refund
+POST /refunds/orders/<order_id>/reconcile     query terminal and converge
+GET  /refunds/orders/<order_id>/segments/<seg_id>/evidence
+                                               advisory plan/voucher cross-check
+
 Every response is JSON.  Errors use ``{"ok":false,"error":{...}}`` with a
 stable machine-readable ``code``.
 """
@@ -25,14 +38,19 @@ import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
+from .refund import RefundError, RefundService
 from .service import RailService, ServiceError
 from .store import StoreError
 
 _TRAIN = re.compile(r"^/trains/([^/]+)(/.*)?$")
 
 
-def make_handler(service: RailService):
+def make_handler(service: RailService, refunds: RefundService | None = None):
+    if refunds is None:
+        refunds = RefundService(service.store.root, rail=service)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "RailGuard/1.0"
 
@@ -53,6 +71,9 @@ def make_handler(service: RailService):
                                 "error": {"code": code, "message": message,
                                           "detail": detail}})
 
+        def _refund_error(self, exc: RefundError):
+            self._error(exc.status, exc.code, exc.message, exc.detail)
+
         def _body(self):
             length = int(self.headers.get("Content-Length") or 0)
             if not length:
@@ -63,6 +84,61 @@ def make_handler(service: RailService):
             except ValueError as exc:
                 raise ServiceError("BAD_JSON", "request body is not JSON: %s" % exc)
 
+        # -- refund routes ------------------------------------------------
+        def _refund_get(self, parts):
+            # ``parts`` is the path segments after "refunds".
+            if not parts:
+                return self._send(200, {"ok": True,
+                                        "orders": refunds.list_orders()})
+            if parts[0] != "orders":
+                self._error(404, "NOT_FOUND", "no refund route for /refunds/...")
+                return
+            if len(parts) == 1:  # GET /refunds/orders
+                return self._send(200, {"ok": True,
+                                        "orders": refunds.list_orders()})
+            order_id = unquote(parts[1])
+            if len(parts) == 2:  # GET /refunds/orders/<id>
+                return self._send(200, {"ok": True,
+                                        "order": refunds.get_order(order_id)})
+            rest = parts[2:]
+            if len(rest) == 2 and rest[0] == "requests":
+                ref_no = unquote(rest[1])
+                return self._send(200, {"ok": True,
+                                        "request": refunds.get_request(
+                                            order_id, ref_no)})
+            if len(rest) == 3 and rest[0] == "segments" and rest[2] == "evidence":
+                seg_id = unquote(rest[1])
+                return self._send(200, {"ok": True,
+                                        "evidence": refunds.segment_evidence(
+                                            order_id, seg_id)})
+            self._error(404, "NOT_FOUND", "no refund route for /refunds/...")
+
+        def _refund_post(self, parts, body):
+            if not parts:
+                self._error(404, "NOT_FOUND",
+                            "use POST /refunds/orders to register an order")
+                return
+            if parts[0] != "orders":
+                self._error(404, "NOT_FOUND", "no refund route for /refunds/...")
+                return
+            if len(parts) == 1:
+                if not isinstance(body, dict):
+                    raise RefundError("BAD_REQUEST", "expected an order object")
+                view = refunds.register_order(body)
+                return self._send(201, {"ok": True, "order": view})
+            order_id = unquote(parts[1])
+            rest = parts[2:]
+            if len(rest) == 1 and rest[0] == "conclusions":
+                result = refunds.add_conclusion(order_id, body or {})
+                return self._send(200, result)
+            if len(rest) == 1 and rest[0] == "requests":
+                result = refunds.create_request(order_id, body or {})
+                return self._send(200 if result.get("replayed") else 201, result)
+            if len(rest) == 1 and rest[0] == "reconcile":
+                result = refunds.reconcile_order(order_id)
+                return self._send(200, result)
+            self._error(404, "NOT_FOUND", "no refund route for /refunds/...")
+
         # -- routes -------------------------------------------------------
         def do_GET(self):
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
@@ -72,6 +148,10 @@ def make_handler(service: RailService):
                 if path == "/trains":
                     return self._send(200, {"ok": True,
                                             "trains": service.list_docs()})
+                if path.startswith("/refunds"):
+                    parts = [p for p in path.split("/") if p]
+                    # parts[0] == "refunds"
+                    return self._refund_get(parts[1:])
                 m = _TRAIN.match(path)
                 if m:
                     doc_id, rest = m.group(1), (m.group(2) or "")
@@ -91,6 +171,8 @@ def make_handler(service: RailService):
                         return self._send(200, {"ok": True,
                                                 "events": service.events(doc_id)})
                 self._error(404, "NOT_FOUND", "no route for %s" % path)
+            except RefundError as exc:
+                self._refund_error(exc)
             except ServiceError as exc:
                 status = {"NOT_FOUND": 404, "DOC_EXISTS": 409}.get(exc.code, 400)
                 self._error(status, exc.code, exc.message, exc.detail)
@@ -108,6 +190,9 @@ def make_handler(service: RailService):
                         raise ServiceError("BAD_JSON", "expected a document object")
                     snap = service.create(body)
                     return self._send(201, {"ok": True, "train": snap})
+                if path.startswith("/refunds"):
+                    parts = [p for p in path.split("/") if p]
+                    return self._refund_post(parts[1:], body)
                 m = _TRAIN.match(path)
                 if not m:
                     self._error(404, "NOT_FOUND", "no route for %s" % path)
@@ -128,6 +213,8 @@ def make_handler(service: RailService):
                     return self._send(200, {"ok": True,
                                             "train": service.replan(doc_id)})
                 self._error(404, "NOT_FOUND", "no route for %s" % path)
+            except RefundError as exc:
+                self._refund_error(exc)
             except ServiceError as exc:
                 status = {"NOT_FOUND": 404}.get(exc.code, 400)
                 self._error(status, exc.code, exc.message, exc.detail)
@@ -139,8 +226,10 @@ def make_handler(service: RailService):
     return Handler
 
 
-def make_server(host, port, root):
+def make_server(host, port, root, refund_terminal_url=None):
     service = RailService(root)
-    httpd = ThreadingHTTPServer((host, port), make_handler(service))
+    refunds = RefundService(root, terminal_url=refund_terminal_url, rail=service)
+    httpd = ThreadingHTTPServer((host, port), make_handler(service, refunds))
     httpd.service = service
+    httpd.refunds = refunds
     return httpd

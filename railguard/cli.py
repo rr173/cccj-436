@@ -28,6 +28,10 @@ def main(argv=None):
     serve.add_argument("--root", required=True, help="state directory")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--refund-terminal-url", default=None,
+                       help="base URL of the independent refund terminal "
+                            "(default: $RAILGUARD_REFUND_TERMINAL_URL or "
+                            "http://127.0.0.1:8766)")
 
     create = sub.add_parser("create", help="create a train from a JSON doc")
     create.add_argument("--root", required=True)
@@ -48,9 +52,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.cmd == "serve":
-            httpd = make_server(args.host, args.port, args.root)
+            httpd = make_server(args.host, args.port, args.root,
+                                 refund_terminal_url=args.refund_terminal_url)
             print("railguard listening on http://%s:%d" % (args.host, args.port),
                   flush=True)
+            if httpd.refunds.client.base_url:
+                print("refund terminal target: %s"
+                      % httpd.refunds.client.base_url, flush=True)
             httpd.serve_forever()
             return 0
         svc = RailService(args.root, budget=getattr(args, "budget", 5.0))
