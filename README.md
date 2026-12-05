@@ -16,6 +16,17 @@ the original payment flows with hard occupancy guards. Out-pay is simulated
 by an **independent, separately restartable local refund terminal**
 (`railguard.refund_terminal`). No real payment channel is involved.
 
+Since 1.2 it tracks **checked luggage in sealed reusable boxes**
+(封签周转箱行李交接), and since 1.3 it adds the **tourist-train dining-car
+meal booking and handover verification** (餐食预订与出餐核验) described
+below: ingredient lots carry allergen labels, prepared product batches
+declare their full composition and inclusive claim windows, the service
+rebuilds confirmed/waitlist lists in booking-acceptance order with a joint
+capacity match, and every handover is checked against the actual box plus a
+look-ahead guarantee for the other confirmed orders. Supplier recalls
+withdraw remaining stock immediately while preserving already-issued
+receipts for passenger notification.
+
 ## Refund quick start (two local processes)
 
 ```bash
@@ -546,6 +557,235 @@ python3 scripts/luggage_demo.py --workdir ./luggage-demo --keep
 
 Luggage tests: `python3 -m unittest discover -s tests -p "test_luggage.py" -v`.
 
+## Tourist-train meal booking and handover verification (餐食预订与出餐核验)
+
+Since 1.3 RailGuard also runs the dining car's reservation ledger.  The
+dining car distributes booked meals stop by stop: a passenger without
+restrictions can also eat the specially prepared (e.g. allergen-free) box,
+but handing that box to an early unrestricted passenger first may make the
+later, restricted booking impossible to honor.  This feature answers two
+questions after every change: **which orders can be fulfilled**
+(confirmed vs. waitlisted), and **whether the box currently in hand may be
+handed over**.  It uses the same persistence style as the luggage/refund
+ledgers: one in-process lock serialises every mutation and the whole meal
+ledger is stored under the reserved id `__meal_ledger__` (atomic
+checksummed `state.json` + audit `events.jsonl`), so restart loses nothing.
+Pure standard library.
+
+### Domain model and rules
+
+* **Ingredient lot (原料批次)** — `POST /meals/ingredients` registers a
+  supplier batch by `lot_no` (supply batch number) with its allergen labels
+  (`allergens`, normalised to deduplicated upper-case codes such as
+  `GLUTEN`, `SOY`, `PEANUT`).  A recalled lot can never be used in a newly
+  registered product batch again.
+* **Finished product batch (成品批次)** — `POST /meals/products` registers one
+  prepared batch with `batch_no` (the finished-batch number printed on the
+  box), `meal` (餐品), `ingredient_lots` (**all** raw lot numbers used),
+  `prepared` portions, `train_id` (a registered RailGuard meal train), and
+  the inclusive claim window `start_station`/`end_station` (or
+  `start_seq`/`end_seq`); **both endpoint stops are included**.  Every
+  portion of one batch is identical; batches never move between trains.
+  `POST /meals/products/<batch_no>/restock` appends prepared portions
+  (追加备餐); restocking a batch that uses a recalled lot is refused.
+* **Booking (预订单)** — `POST /meals/orders` creates exactly one portion per
+  order: `train_id`, `pickup_station` (领取站), non-empty
+  `acceptable_meals[]` and `avoid_allergens[]` (empty means no restriction;
+  optional `order_id`, `passenger_name`, `contact`).  Meal/prep entry is
+  allowed before departure; the car separately registers its current
+  serving stop with `POST /meals/trains/<train_id>/serving`, which may only
+  advance in stop order (re-registering the current stop is a no-op).
+* **Allocation round (确认/候补)** — whenever available products or live
+  bookings change (new booking, cancel, restock, product registration,
+  serving-stop advance, handover, recall), the lists are rebuilt from
+  scratch in **booking acceptance order**.  Orders already delivered,
+  cancelled or expired are excluded.  Walking the orders in order, the
+  service asks a deterministic bipartite capacity match (orders → batches
+  with per-batch remaining capacities; edges require same train, the
+  pickup inside the inclusive window, an accepted dish, and no avoided
+  allergen in the batch's derived labels) whether **this order together
+  with all orders already confirmed in this round** can each receive one
+  portion.  If yes it is `confirmed`; otherwise it is `waitlisted` and the
+  next order is still considered.  Unhanded portions may be re-arranged on
+  every rebuild; one portion is consumed at most once even when its batch
+  is claimable at several stops.  The round stores a deterministic
+  suggested `assignments` map (order → batch).
+* **Station pass** — advancing the serving stop past an order's pickup
+  stop (`pickup_seq < current_seq`) closes that uncollected order as
+  `expired` (过站结束); it is never re-queued.  A booking entered for an
+  already-passed stop is born `expired`.
+* **Handover verification (出餐核验)** — `POST
+  /meals/orders/<order_id>/handover` takes the confirmed order and the
+  `batch_no` actually taken from the shelf.  It is accepted only when:
+  the order is `confirmed`; the train has a current serving stop equal to
+  the order's pickup stop (领餐只在本车当前发餐站办理; a submitted
+  `station` must agree); the batch belongs to the same train; it matches
+  the order on dish/window/allergen; it is not recalled and still has a
+  free portion; and — the decisive guard — after issuing this one portion
+  from the named batch (its capacity decremented), **every other currently
+  confirmed order is still jointly fulfillable**.  Failure is
+  `HANDOVER_WOULD_STRAND` (409) with `stranded_orders` naming the bookings
+  that would be lost; no receipt or stock movement is written.  On
+  acceptance a immutable **receipt** (`RC-####`) is stored with the actual
+  `batch_no`, the full `ingredient_lots` list and allergen snapshot; the
+  order becomes `delivered`, the batch's `delivered_count` rises, and the
+  round is rebuilt (waitlisted orders may be promoted).  Re-posting the
+  same handover `request_id` returns the original receipt.
+* **Recall (召回)** — `POST /meals/recalls` `{lot_no, reason}` recalls a
+  raw-material lot.  For every product batch using it, the then-remaining
+  portions (`prepared - delivered - already_recalled`) leave available
+  stock immediately (`recalled_count`), and the affected trains'
+  confirmation/waitlist lists are rebuilt at once (orders may drop to
+  waitlist or be reassigned to safe batches).  Already issued meals keep
+  their receipts; `GET /meals/recalls/<lot_no>` returns the recall record,
+  affected batches, **the receipts involving the recalled lot and the
+  `notifiable_orders`** (order id, passenger/contact, station, batch) so
+  the crew can notify those travellers.  Issued portions are never
+  restored and those passengers are never put back on the waitlist;
+  delivered/cancelled/expired orders never re-enter allocation.
+
+### Request numbers and concurrency
+
+Every mutating call carries a client-generated **`request_id`**.  The same
+number with the same route+content returns the original result with
+`"replayed": true` (HTTP 200 on replay vs 201 on first acceptance); the
+same number with different content is refused `REQUEST_ID_CONFLICT`
+(409) with the stored/incoming routes.  All mutations run under one
+process-wide lock with an atomic snapshot write, so concurrent
+补货/领餐/召回 requests get a single consistent total order; the operation
+ledger is persisted, so retries and restarts are safe.
+
+### Meal HTTP API
+
+All responses use the standard envelope; mutating calls are POST with
+`request_id` in the body.
+
+| method | path | meaning |
+| --- | --- | --- |
+| POST | `/meals/trains` | register a meal train with ordered named stops |
+| GET | `/meals/trains` | list meal trains + serving state/counts |
+| GET | `/meals/trains/<train_id>` | full snapshot: stops, current stop, products with remaining qty, orders, latest plan, receipts, counts |
+| POST | `/meals/trains/<train_id>/serving` | register current serving station (`station` name or `seq`; monotonic) |
+| GET | `/meals/trains/<train_id>/orders[?status=]` | orders of one train |
+| GET | `/meals/trains/<train_id>/products` | product batches + remaining quantities |
+| GET | `/meals/trains/<train_id>/receipts[?lot_no=]` | handover receipts of one train |
+| POST | `/meals/ingredients` | register ingredient lot + allergen labels |
+| GET | `/meals/ingredients` / `/meals/ingredients/<lot_no>` | list / inspect lots (with used-by batches) |
+| POST | `/meals/products` | register a finished product batch |
+| GET | `/meals/products/<batch_no>` | one batch with remaining/recall/restock detail |
+| POST | `/meals/products/<batch_no>/restock` | append prepared portions (`add_count`) |
+| POST | `/meals/orders` | place a booking (system id `MO-####` if `order_id` omitted) |
+| GET | `/meals/orders/<order_id>` | order state, assigned batch, history and receipt |
+| POST | `/meals/orders/<order_id>/cancel` | cancel a live (confirmed/waitlisted) order |
+| POST | `/meals/orders/<order_id>/handover` | verify and issue one meal `{batch_no, station?}` |
+| GET | `/meals/receipts/<receipt_id>` | one immutable receipt |
+| POST | `/meals/recalls` | recall an ingredient lot `{lot_no, reason}` |
+| GET | `/meals/recalls` | list recalls |
+| GET | `/meals/recalls/<lot_no>` | recall + affected batches + receipts + notifiable orders |
+
+Common error codes: `MISSING_REQUEST_ID`, `REQUEST_ID_CONFLICT`,
+`TRAIN_NOT_FOUND`, `TRAIN_EXISTS`, `DUP_STOP_SEQ`, `DUP_STOP_NAME`,
+`BAD_STOP_ORDER`, `STOP_NOT_FOUND`, `BAD_WINDOW`,
+`INGREDIENT_NOT_FOUND`, `INGREDIENT_LOT_EXISTS`,
+`INGREDIENT_ALREADY_RECALLED`, `RECALLED_INGREDIENT`,
+`PRODUCT_BATCH_NOT_FOUND`, `PRODUCT_BATCH_EXISTS`, `BATCH_TRAIN_MISMATCH`,
+`BATCH_DOES_NOT_MATCH_ORDER`, `BATCH_RECALLED`, `BATCH_NOT_AVAILABLE`,
+`ORDER_NOT_FOUND`, `ORDER_EXISTS`, `ORDER_WAITLISTED`,
+`ORDER_ALREADY_DELIVERED`, `ORDER_CANCELLED`, `ORDER_EXPIRED`,
+`SERVING_STATION_NOT_SET`, `BAD_SERVING_STATION_ORDER`,
+`PICKUP_STATION_NOT_CURRENT`, `STATION_MISMATCH`,
+`HANDOVER_WOULD_STRAND`, `RECALL_NOT_FOUND`.  Conflicts return 409,
+unknown resources 404, validation problems 400.
+
+### curl walkthrough — protect the later allergic passenger
+
+Start the service as usual (`python3 -m railguard.cli serve --root ./state
+--host 127.0.0.1 --port 8765`) and register the shipped T901 stops
+(`examples/meal_train_t901.json`):
+
+```bash
+# Start the service as usual:
+#   python3 -m railguard.cli serve --root ./state --host 127.0.0.1 --port 8765
+# register the shipped T901 stops (examples/meal_train_t901.json)
+curl -s -X POST localhost:8765/meals/trains -H 'Content-Type: application/json' \
+     -d @examples/meal_train_t901.json
+# ingredient lots with allergen labels (labels are normalised to upper case)
+for payload in \
+  '{"request_id":"curl-ing-rice","lot_no":"LOT-RICE-01","name":"大米","allergens":[]}' \
+  '{"request_id":"curl-ing-chk","lot_no":"LOT-CHICKEN-01","name":"鸡胸肉","allergens":[]}' \
+  '{"request_id":"curl-ing-veg","lot_no":"LOT-VEG-01","name":"时令蔬菜","allergens":[]}' \
+  '{"request_id":"curl-ing-sauce","lot_no":"LOT-SAUCE-01","name":"酱香汁","allergens":["soy","gluten"]}'; do
+  curl -s -X POST localhost:8765/meals/ingredients -H 'Content-Type: application/json' -d "$payload"
+done
+# the one allergen-free special batch, claimable at every stop (1 portion)
+curl -s -X POST localhost:8765/meals/products -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-prod-gf","batch_no":"PB-GF-01","meal":"无麸质鸡胸餐","train_id":"T901",
+  "ingredient_lots":["LOT-RICE-01","LOT-CHICKEN-01","LOT-VEG-01"],"prepared":1,
+  "start_station":"昆明","end_station":"丽江"}'
+# the standard batch with SOY/GLUTEN, 3 portions, same inclusive window
+curl -s -X POST localhost:8765/meals/products -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-prod-std","batch_no":"PB-STD-01","meal":"酱香鸡肉饭","train_id":"T901",
+  "ingredient_lots":["LOT-RICE-01","LOT-CHICKEN-01","LOT-SAUCE-01"],"prepared":3,
+  "start_station":"昆明","end_station":"丽江"}'
+# early unrestricted Kunming order, accepted first
+curl -s -X POST localhost:8765/meals/orders -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-ord-early","order_id":"M-KM-01","train_id":"T901","pickup_station":"昆明",
+  "acceptable_meals":["无麸质鸡胸餐","酱香鸡肉饭"],"avoid_allergens":[]}'
+# later Lijiang passenger: only the GF meal is safe (avoids GLUTEN+SOY)
+curl -s -X POST localhost:8765/meals/orders -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-ord-late","order_id":"M-LJ-02","train_id":"T901","pickup_station":"丽江",
+  "acceptable_meals":["无麸质鸡胸餐"],"avoid_allergens":["GLUTEN","SOY"]}'
+# register the current serving stop, then try the tempting wrong handover:
+curl -s -X POST localhost:8765/meals/trains/T901/serving -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-srv-km","station":"昆明"}'
+curl -s -X POST localhost:8765/meals/orders/M-KM-01/handover \
+     -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-hand-wrong","batch_no":"PB-GF-01"}'
+# -> 409 HANDOVER_WOULD_STRAND, detail.stranded_orders = ["M-LJ-02"]
+# give the early passenger the standard batch instead (receipt keeps both
+# the actual batch and its ingredient lots):
+curl -s -X POST localhost:8765/meals/orders/M-KM-01/handover \
+     -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-hand-std","batch_no":"PB-STD-01"}'
+# advance to Lijiang and issue the protected GF portion to M-LJ-02
+curl -s -X POST localhost:8765/meals/trains/T901/serving -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-srv-lj","station":"丽江"}'
+curl -s -X POST localhost:8765/meals/orders/M-LJ-02/handover \
+     -H 'Content-Type: application/json' -d '{
+  "request_id":"curl-hand-gf","batch_no":"PB-GF-01"}'
+# inspect per-train order statuses, batch remaining quantities and receipts:
+curl -s localhost:8765/meals/trains/T901 | python3 -m json.tool
+```
+
+A recall then splits issued from unissued meals exactly as the scripted
+demo shows: `POST /meals/recalls {"request_id":"...","lot_no":"LOT-LETTUCE-33",
+"reason":"..."}` withdraws the remaining portions of every batch using that
+lot and rebuilds the lists; `GET /meals/recalls/LOT-LETTUCE-33` returns the
+preserved receipts and the `notifiable_orders` to contact.
+
+### Reproducible scripted example and tests
+
+The one-command walkthrough starts the real HTTP process on an ephemeral
+port with a fresh workdir, restarts it, exercises request-id replay/
+conflict and a concurrency burst, and asserts every rule above — including
+the two required stories (the later allergic passenger keeping her one
+protected portion, and one recall's different handling of already-issued
+vs. unissued meals). It prints `通过 N / N 项检查` and writes
+`meal_summary.json`; exit code is 0 only when every check passes:
+
+```bash
+python3 scripts/meal_demo.py                         # fresh temp workdir
+python3 scripts/meal_demo.py --workdir ./meal-demo --keep
+```
+
+Meal tests (registration validation, greedy allocation, the handover
+look-ahead guard, station expiry, cancel/restock, recall split,
+idempotency, restart and concurrency, plus an HTTP roundtrip):
+
+```bash
+python3 -m unittest tests.test_meals -v
+```
+
 ## Restart recovery
 
 `JsonStore` keeps `<root>/<doc>/state.json` (checksummed, written via temp
@@ -573,3 +813,16 @@ declaration; the operation-id ledger is reloaded too, so a retried request is
 still recognised as a replay or an `OP_ID_CONFLICT`.
 `scripts/luggage_demo.py` restarts the HTTP process and re-queries all of the
 above.
+
+The meal feature uses the same mechanism under the reserved id
+`__meal_ledger__`.  After a restart a fresh `MealService(root)` reloads every
+train and its current serving stop, ingredient lots (including recall
+state), product batches with delivered/recalled counts and restock history,
+every booking with its status and history, the latest allocation plan, all
+handover receipts (actual batch + ingredient lots) and recall records; the
+request-number ledger is reloaded too, so a retried handover/recall returns
+the original result (`replayed: true`) and a reused number with changed
+content is still refused `REQUEST_ID_CONFLICT`.  `scripts/meal_demo.py`
+restarts the HTTP process, re-queries the T901/T902 snapshots and the recall
+detail, and replays the Lijiang GF handover to prove no second portion is
+issued.

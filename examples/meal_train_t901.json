@@ -1,0 +1,9 @@
+{
+  "request_id": "curl-meal-train-t901",
+  "train_id": "T901",
+  "stops": [
+    {"seq": 1, "name": "昆明"},
+    {"seq": 2, "name": "大理"},
+    {"seq": 3, "name": "丽江"}
+  ]
+}

@@ -52,6 +52,30 @@ GET  /luggage/missing                          list missing records
 GET  /luggage/missing/<missing_id>             one record + frozen trace
 POST /luggage/missing/recover                  recover a found missing item
 
+Meal bookings and handover verification (see :mod:`railguard.meals`):
+
+POST /meals/trains                             register a meal train + stops
+GET  /meals/trains                             list meal trains
+GET  /meals/trains/<train_id>                  full meal service snapshot
+POST /meals/trains/<train_id>/serving          register current serving stop
+GET  /meals/trains/<train_id>/orders           orders of one train (?status=)
+GET  /meals/trains/<train_id>/products         finished batch remaining stock
+GET  /meals/trains/<train_id>/receipts         handover receipts of one train
+POST /meals/ingredients                        register an ingredient lot + labels
+GET  /meals/ingredients                        list ingredient lots
+GET  /meals/ingredients/<lot_no>               one ingredient lot
+POST /meals/products                           register a finished product batch
+GET  /meals/products/<batch_no>                one product batch + remaining
+POST /meals/products/<batch_no>/restock        append prepared portions
+POST /meals/orders                             place a meal booking
+GET  /meals/orders/<order_id>                  one order (+ receipt/history)
+POST /meals/orders/<order_id>/cancel           cancel a live booking
+POST /meals/orders/<order_id>/handover         verify and issue one meal
+GET  /meals/receipts/<receipt_id>              one handover receipt
+POST /meals/recalls                            recall an ingredient lot
+GET  /meals/recalls                            list recalls
+GET  /meals/recalls/<lot_no>                   recall + affected receipts/orders
+
 Every response is JSON.  Errors use ``{"ok":false,"error":{...}}`` with a
 stable machine-readable ``code``.
 """
@@ -64,6 +88,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote
 
 from .luggage import LuggageError, LuggageService
+from .meals import MealError, MealService
 from .refund import RefundError, RefundService
 from .service import RailService, ServiceError
 from .store import StoreError
@@ -72,11 +97,14 @@ _TRAIN = re.compile(r"^/trains/([^/]+)(/.*)?$")
 
 
 def make_handler(service: RailService, refunds: RefundService | None = None,
-                 luggage: LuggageService | None = None):
+                 luggage: LuggageService | None = None,
+                 meals: MealService | None = None):
     if refunds is None:
         refunds = RefundService(service.store.root, rail=service)
     if luggage is None:
         luggage = LuggageService(service.store.root, store=service.store)
+    if meals is None:
+        meals = MealService(service.store.root, store=service.store)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "RailGuard/1.0"
@@ -102,6 +130,9 @@ def make_handler(service: RailService, refunds: RefundService | None = None,
             self._error(exc.status, exc.code, exc.message, exc.detail)
 
         def _luggage_error(self, exc: LuggageError):
+            self._error(exc.status, exc.code, exc.message, exc.detail)
+
+        def _meal_error(self, exc: MealError):
             self._error(exc.status, exc.code, exc.message, exc.detail)
 
         def _body(self):
@@ -288,6 +319,117 @@ def make_handler(service: RailService, refunds: RefundService | None = None,
             self_h._error(404, "NOT_FOUND",
                           "no luggage route for /luggage/%s" % "/".join(parts))
 
+        # -- meal routes ---------------------------------------------------
+        def _meal_get(self_h, parts, query):
+            # ``parts`` are path segments after "meals".
+            if not parts:
+                return self_h._error(404, "NOT_FOUND",
+                                     "use a /meals/<resource> route")
+            resource = parts[0]
+            if resource == "trains":
+                if len(parts) == 1:
+                    return self_h._send(200, {"ok": True,
+                                              "trains": meals.list_trains()})
+                train_id = unquote(parts[1])
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                                             "train": meals.get_train(train_id)})
+                if len(parts) == 3 and parts[2] == "orders":
+                    status = query.get("status", [None])[0]
+                    return self_h._send(200, {"ok": True, "train_id": train_id,
+                        "orders": meals.list_orders(train_id=train_id,
+                                                     status=status)})
+                if len(parts) == 3 and parts[2] == "products":
+                    return self_h._send(200, {"ok": True, "train_id": train_id,
+                        "products": meals.list_products(train_id=train_id)})
+                if len(parts) == 3 and parts[2] == "receipts":
+                    lot_no = query.get("lot_no", [None])[0]
+                    return self_h._send(200, {"ok": True, "train_id": train_id,
+                        "receipts": meals.list_receipts(train_id=train_id,
+                                                        lot_no=lot_no)})
+            if resource == "orders":
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                        "order": meals.get_order(unquote(parts[1]))})
+            if resource == "products":
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                        "product": meals.get_product(unquote(parts[1]))})
+            if resource == "ingredients":
+                if len(parts) == 1:
+                    return self_h._send(200, {"ok": True,
+                        "ingredients": meals.list_ingredients()})
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                        "ingredient": meals.get_ingredient(unquote(parts[1]))})
+            if resource == "receipts":
+                if len(parts) == 2:
+                    return self_h._send(200, {"ok": True,
+                        "receipt": meals.get_receipt(unquote(parts[1]))})
+            if resource == "recalls":
+                if len(parts) == 1:
+                    return self_h._send(200, {"ok": True,
+                        "recalls": meals.list_recalls()})
+                if len(parts) == 2:
+                    # Flatten the composite recall detail (record plus
+                    # affected batches, receipts and notifiable orders).
+                    return self_h._send(200, {"ok": True,
+                        **meals.get_recall(unquote(parts[1]))})
+            self_h._error(404, "NOT_FOUND",
+                          "no meal route for /meals/%s" % "/".join(parts))
+
+        def _meal_post(self_h, parts, body):
+            if not parts:
+                return self_h._error(404, "NOT_FOUND",
+                                     "use a /meals/<resource> route")
+            resource = parts[0]
+            payload = body if isinstance(body, dict) else {}
+
+            def created(result):
+                # First acceptance is 201; an idempotent replay of the same
+                # request_id is 200.
+                return self_h._send(200 if result.get("replayed") else 201,
+                                    {"ok": True, **result})
+
+            if resource == "trains":
+                if len(parts) == 1:
+                    return created(meals.register_train(payload))
+                train_id = unquote(parts[1])
+                payload = dict(payload)
+                payload.setdefault("train_id", train_id)
+                if len(parts) == 3 and parts[2] == "serving":
+                    return self_h._send(200, {"ok": True,
+                        **meals.set_serving_station(payload)})
+            if resource == "ingredients" and len(parts) == 1:
+                return created(meals.register_ingredient(payload))
+            if resource == "products":
+                if len(parts) == 1:
+                    return created(meals.register_product(payload))
+                batch_no = unquote(parts[1])
+                payload = dict(payload)
+                payload.setdefault("batch_no", batch_no)
+                if len(parts) == 3 and parts[2] == "restock":
+                    return self_h._send(200, {"ok": True,
+                        **meals.restock_product(payload)})
+            if resource == "orders":
+                if len(parts) == 1:
+                    return created(meals.create_order(payload))
+                order_id = unquote(parts[1])
+                payload = dict(payload)
+                payload.setdefault("order_id", order_id)
+                if len(parts) == 3 and parts[2] == "cancel":
+                    return self_h._send(200, {"ok": True,
+                        **meals.cancel_order(payload)})
+                if len(parts) == 3 and parts[2] == "handover":
+                    result = meals.handover(payload)
+                    return self_h._send(
+                        200 if result.get("replayed") else 201,
+                        {"ok": True, **result})
+            if resource == "recalls" and len(parts) == 1:
+                return created(meals.recall_ingredient(payload))
+            self_h._error(404, "NOT_FOUND",
+                          "no meal route for /meals/%s" % "/".join(parts))
+
         # -- routes -------------------------------------------------------
         def do_GET(self):
             raw_path, _, raw_query = self.path.partition("?")
@@ -307,6 +449,10 @@ def make_handler(service: RailService, refunds: RefundService | None = None,
                     parts = [p for p in path.split("/") if p]
                     # parts[0] == "luggage"
                     return self._luggage_get(parts[1:], query)
+                if path.startswith("/meals"):
+                    parts = [p for p in path.split("/") if p]
+                    # parts[0] == "meals"
+                    return self._meal_get(parts[1:], query)
                 m = _TRAIN.match(path)
                 if m:
                     doc_id, rest = m.group(1), (m.group(2) or "")
@@ -328,6 +474,8 @@ def make_handler(service: RailService, refunds: RefundService | None = None,
                 self._error(404, "NOT_FOUND", "no route for %s" % path)
             except LuggageError as exc:
                 self._luggage_error(exc)
+            except MealError as exc:
+                self._meal_error(exc)
             except RefundError as exc:
                 self._refund_error(exc)
             except ServiceError as exc:
@@ -353,6 +501,9 @@ def make_handler(service: RailService, refunds: RefundService | None = None,
                 if path.startswith("/luggage"):
                     parts = [p for p in path.split("/") if p]
                     return self._luggage_post(parts[1:], body)
+                if path.startswith("/meals"):
+                    parts = [p for p in path.split("/") if p]
+                    return self._meal_post(parts[1:], body)
                 m = _TRAIN.match(path)
                 if not m:
                     self._error(404, "NOT_FOUND", "no route for %s" % path)
@@ -375,6 +526,8 @@ def make_handler(service: RailService, refunds: RefundService | None = None,
                 self._error(404, "NOT_FOUND", "no route for %s" % path)
             except LuggageError as exc:
                 self._luggage_error(exc)
+            except MealError as exc:
+                self._meal_error(exc)
             except RefundError as exc:
                 self._refund_error(exc)
             except ServiceError as exc:
@@ -392,9 +545,11 @@ def make_server(host, port, root, refund_terminal_url=None):
     service = RailService(root)
     refunds = RefundService(root, terminal_url=refund_terminal_url, rail=service)
     luggage = LuggageService(root, store=service.store)
+    meals = MealService(root, store=service.store)
     httpd = ThreadingHTTPServer((host, port),
-                                make_handler(service, refunds, luggage))
+                                make_handler(service, refunds, luggage, meals))
     httpd.service = service
     httpd.refunds = refunds
     httpd.luggage = luggage
+    httpd.meals = meals
     return httpd
